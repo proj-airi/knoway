@@ -116,23 +116,23 @@ func (m *routeDefault) HandleRequest(ctx context.Context, request object.LLMRequ
 	}
 
 	var retriedCount uint64
+	var resp object.LLMResponse
+	var err error
+
+	failedClusters := make(map[string]struct{}, len(m.cfg.GetTargets()))
 
 	// Fallback loop
 	for {
-		var clusterName string
-
-		// default lb policy
-		if m.cfg.GetLoadBalancePolicy() == routev1alpha1.LoadBalancePolicy_LOAD_BALANCE_POLICY_UNSPECIFIED {
-			clusterName = m.cfg.GetTargets()[0].GetDestination().GetCluster()
-		} else {
-			clusterName = m.loadBalancer.Next(ctx, request)
+		clusterName := m.nextCluster(ctx, request, failedClusters)
+		if clusterName == "" {
+			return resp, err
 		}
 
 		if m.cfg.GetFallback() != nil && m.cfg.GetFallback().GetPreDelay() != nil && retriedCount > 0 {
 			time.Sleep(m.cfg.GetFallback().GetPreDelay().AsDuration())
 		}
 
-		resp, err := clustermanager.HandleRequest(ctx, clusterName, request)
+		resp, err = clustermanager.HandleRequest(ctx, clusterName, request)
 
 		switch request.GetRequestType() {
 		case object.RequestTypeChatCompletions, object.RequestTypeCompletions:
@@ -180,6 +180,8 @@ func (m *routeDefault) HandleRequest(ctx context.Context, request object.LLMRequ
 			return resp, err
 		}
 
+		failedClusters[clusterName] = struct{}{}
+
 		if m.cfg.GetFallback().GetPostDelay() != nil {
 			time.Sleep(m.cfg.GetFallback().GetPostDelay().AsDuration())
 		}
@@ -194,6 +196,46 @@ func (m *routeDefault) HandleRequest(ctx context.Context, request object.LLMRequ
 			continue
 		}
 	}
+}
+
+func (m *routeDefault) nextCluster(ctx context.Context, request object.LLMRequest, excluded map[string]struct{}) string {
+	if len(m.cfg.GetTargets()) == 0 {
+		return ""
+	}
+
+	if m.cfg.GetLoadBalancePolicy() == routev1alpha1.LoadBalancePolicy_LOAD_BALANCE_POLICY_UNSPECIFIED {
+		return firstAvailableTarget(m.cfg.GetTargets(), excluded)
+	}
+
+	for range m.cfg.GetTargets() {
+		clusterName := m.loadBalancer.Next(ctx, request)
+		if clusterName == "" {
+			continue
+		}
+
+		if _, ok := excluded[clusterName]; !ok {
+			return clusterName
+		}
+	}
+
+	return firstAvailableTarget(m.cfg.GetTargets(), excluded)
+}
+
+func firstAvailableTarget(targets []*routev1alpha1.RouteTarget, excluded map[string]struct{}) string {
+	for _, target := range targets {
+		clusterName := target.GetDestination().GetCluster()
+		if clusterName == "" {
+			continue
+		}
+
+		if _, ok := excluded[clusterName]; ok {
+			continue
+		}
+
+		return clusterName
+	}
+
+	return ""
 }
 
 func buildBackendNsMap(cfg *routev1alpha1.Route) map[string]string {
