@@ -1,9 +1,12 @@
 package tts
 
 import (
+	"errors"
+	"net/http"
 	"net/http/httptest"
 	"testing"
 
+	"github.com/moeru-ai/unspeech/pkg/backend/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -46,6 +49,52 @@ func TestListVoicesForCluster_Unimplemented(t *testing.T) {
 	// Default branch returns (nil, nil) for unknown/unmapped providers.
 	require.NoError(t, err)
 	assert.Empty(t, voices)
+}
+
+func TestAggregateVoices_PartialFailureSurfacesErrors(t *testing.T) {
+	// Reproduces the production case where microsoft cluster returned 429 but
+	// the gateway silently returned 200 with a truncated voices list, so the
+	// frontend never knew anything was wrong.
+	clusters := []*v1alpha1.Cluster{
+		{Name: "microsoft/v1", Provider: v1alpha1.ClusterProvider_MICROSOFT_SPEECH_SERVICE_V1},
+		{Name: "openai/v1", Provider: v1alpha1.ClusterProvider_OPEN_AI_V1_SPEECH},
+	}
+
+	fetch := func(_ *http.Request, c *v1alpha1.Cluster) ([]types.Voice, error) {
+		if c.GetName() == "microsoft/v1" {
+			return nil, errors.New("microsoft speech returned 429: Quota Exceeded")
+		}
+
+		return []types.Voice{{ID: "alloy", Name: "Alloy"}}, nil
+	}
+
+	req := httptest.NewRequest("GET", "/", nil)
+	resp := aggregateVoices(req, clusters, fetch)
+
+	require.Len(t, resp.Errors, 1)
+	assert.Equal(t, "microsoft/v1", resp.Errors[0].Cluster)
+	assert.Contains(t, resp.Errors[0].Error, "Quota Exceeded")
+
+	// Successful cluster's voices survive partial failure.
+	require.Len(t, resp.Voices, 1)
+	assert.Equal(t, "alloy", resp.Voices[0].ID)
+	assert.Equal(t, []string{"openai/v1"}, resp.Voices[0].CompatibleModels)
+}
+
+func TestAggregateVoices_AllSuccessOmitsErrorsField(t *testing.T) {
+	// Backwards-compat guard: when nothing fails, the JSON shape must stay
+	// identical to the legacy {voices: [...]} contract — no errors key.
+	clusters := []*v1alpha1.Cluster{
+		{Name: "openai/v1", Provider: v1alpha1.ClusterProvider_OPEN_AI_V1_SPEECH},
+	}
+	fetch := func(_ *http.Request, _ *v1alpha1.Cluster) ([]types.Voice, error) {
+		return []types.Voice{{ID: "alloy"}}, nil
+	}
+
+	resp := aggregateVoices(httptest.NewRequest("GET", "/", nil), clusters, fetch)
+
+	assert.Empty(t, resp.Errors, "Errors slice must stay empty so json:omitempty drops the key")
+	assert.Len(t, resp.Voices, 1)
 }
 
 func TestMicrosoftRegion(t *testing.T) {

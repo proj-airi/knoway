@@ -107,6 +107,24 @@ func listVoicesForCluster(request *http.Request, cluster *v1alpha1.Cluster) ([]t
 	}
 }
 
+// VoiceClusterError describes a single cluster's failure during voices
+// aggregation. Surfaced in ListVoicesResponse.Errors so callers can detect
+// partial failure (e.g. one upstream hit quota) instead of silently receiving
+// a truncated voices list and assuming the gateway succeeded.
+type VoiceClusterError struct {
+	Cluster string `json:"cluster"`
+	Error   string `json:"error"`
+}
+
+// ListVoicesResponse extends unspeech's ListVoicesResponse shape with a
+// per-cluster Errors field. `omitempty` keeps the wire contract backwards
+// compatible: when every cluster succeeds, the JSON is identical to what we
+// returned before this field existed.
+type ListVoicesResponse struct {
+	Voices []types.Voice       `json:"voices"`
+	Errors []VoiceClusterError `json:"errors,omitempty"`
+}
+
 func (l *OpenAITextToSpeechListener) listVoices(_ http.ResponseWriter, request *http.Request) (any, error) {
 	// Run pre-filters (auth, etc.)
 	for _, f := range l.filters.OnRequestPreFilters() {
@@ -133,13 +151,31 @@ func (l *OpenAITextToSpeechListener) listVoices(_ http.ResponseWriter, request *
 		return strings.Compare(clusters[i].GetName(), clusters[j].GetName()) < 0
 	})
 
-	// Aggregate voices from all clusters into unspeech's rich schema.
+	return aggregateVoices(request, clusters, listVoicesForCluster), nil
+}
+
+// listVoicesFn is the per-cluster fetch function injected into aggregateVoices.
+// Extracted so unit tests can drive aggregation without standing up real clusters.
+type listVoicesFn func(*http.Request, *v1alpha1.Cluster) ([]types.Voice, error)
+
+// aggregateVoices walks the cluster list, calling fetch for each one, and
+// returns a partial-success response: voices from successful clusters plus an
+// Errors slice describing failures. A single cluster's error never aborts the
+// aggregation — that's the whole point, since multi-provider deployments are
+// expected to keep working when one upstream is throttled.
+func aggregateVoices(request *http.Request, clusters []*v1alpha1.Cluster, fetch listVoicesFn) ListVoicesResponse {
 	allVoices := make([]types.Voice, 0)
+	clusterErrors := make([]VoiceClusterError, 0)
 
 	for _, c := range clusters {
-		voices, err := listVoicesForCluster(request, c)
+		voices, err := fetch(request, c)
 		if err != nil {
 			slog.Error("failed to list voices for cluster", "cluster", c.GetName(), "error", err)
+
+			clusterErrors = append(clusterErrors, VoiceClusterError{
+				Cluster: c.GetName(),
+				Error:   err.Error(),
+			})
 
 			continue
 		}
@@ -155,5 +191,5 @@ func (l *OpenAITextToSpeechListener) listVoices(_ http.ResponseWriter, request *
 		allVoices = append(allVoices, voices...)
 	}
 
-	return types.ListVoicesResponse{Voices: allVoices}, nil
+	return ListVoicesResponse{Voices: allVoices, Errors: clusterErrors}
 }
