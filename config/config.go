@@ -21,6 +21,7 @@ type Config struct {
 
 	StaticListeners []map[string]interface{} `yaml:"staticListeners" json:"staticListeners"`
 	StaticClusters  []map[string]interface{} `yaml:"staticClusters" json:"staticClusters"`
+	StaticRoutes    []map[string]interface{} `yaml:"staticRoutes" json:"staticRoutes"`
 }
 
 // LoadConfig loads the configuration from the specified YAML file

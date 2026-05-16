@@ -37,10 +37,12 @@ import (
 	knowaydevv1alpha1 "knoway.dev/api/v1alpha1"
 
 	clusters "knoway.dev/api/clusters/v1alpha1"
+	routes "knoway.dev/api/route/v1alpha1"
 	"knoway.dev/cmd/gateway"
 	"knoway.dev/cmd/server"
 	"knoway.dev/config"
 	"knoway.dev/pkg/bootkit"
+	routemanager "knoway.dev/pkg/route/manager"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -105,12 +107,28 @@ func main() {
 			return
 		}
 
+		staticRoutes, err := toRouteSlice(cfg.StaticRoutes)
+		if err != nil {
+			slog.Error("Failed to load static routes", "error", err)
+			return
+		}
+
 		if len(staticClusters) == 0 {
 			slog.Warn("No static clusters configured", "config", configPath)
 		}
 
 		app.Add(func(_ context.Context, lifeCycle bootkit.LifeCycle) error {
-			return gateway.StaticRegisterClusters(staticClusters, lifeCycle)
+			if err := gateway.StaticRegisterClusters(staticClusters, lifeCycle); err != nil {
+				return err
+			}
+
+			for _, route := range staticRoutes {
+				if err := routemanager.RegisterMatchRouteWithConfig(route, lifeCycle); err != nil {
+					return err
+				}
+			}
+
+			return nil
 		})
 	} else {
 		// Start the server and handle errors gracefully
@@ -171,4 +189,28 @@ func toClusterMap(staticCluster []map[string]interface{}) (map[string]*clusters.
 	}
 
 	return clusterMap, nil
+}
+
+func toRouteSlice(staticRoutes []map[string]interface{}) ([]*routes.Route, error) {
+	routeSlice := make([]*routes.Route, 0, len(staticRoutes))
+
+	for i, c := range staticRoutes {
+		bs, err := yaml.Marshal(c)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal static route %d: %w", i, err)
+		}
+
+		route := new(routes.Route)
+		if err := protoyaml.Unmarshal(bs, route); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal static route %d: %w", i, err)
+		}
+
+		if route.GetName() == "" {
+			return nil, fmt.Errorf("static route %d missing name", i)
+		}
+
+		routeSlice = append(routeSlice, route)
+	}
+
+	return routeSlice, nil
 }
